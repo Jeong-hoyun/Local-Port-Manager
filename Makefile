@@ -4,7 +4,7 @@ APP := Local\ Port\ Manager.app
 APP_EXECUTABLE := $(APP)/Contents/MacOS/LocalPortManager
 APP_PLIST := $(APP)/Contents/Info.plist
 
-.PHONY: all app clean
+.PHONY: all app test clean
 all: port-manager app
 app: $(APP_EXECUTABLE) $(APP_PLIST)
 	@if ! codesign --verify "Local Port Manager.app" 2>/dev/null; then \
@@ -33,5 +33,11 @@ $(APP_PLIST): Info.plist
 ports.o: ports.c ports.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -c -o $@ ports.c
 
+test: tests/port-probe
+	python3 tests/integration.py ./tests/port-probe
+
+tests/port-probe: tests/port_probe.c ports.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -I. $(LDFLAGS) -o $@ tests/port_probe.c ports.o $(LDLIBS)
+
 clean:
-	rm -rf port-manager ports.o "Local Port Manager.app"
+	rm -rf port-manager ports.o tests/port-probe "Local Port Manager.app"

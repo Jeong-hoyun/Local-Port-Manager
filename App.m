@@ -9,6 +9,7 @@
 @property(nonatomic, strong) NSTextField *status;
 @property(nonatomic, strong) NSButton *terminateButton;
 @property(nonatomic, strong) NSTimer *timer;
+@property(nonatomic, strong) NSButton *autoRefreshButton;
 @property(nonatomic, strong) NSTextField *addressValue;
 @property(nonatomic, strong) NSTextField *pathValue;
 @property(nonatomic, strong) NSSearchField *searchField;
@@ -82,7 +83,16 @@ typedef NS_ENUM(NSUInteger, PortColumn) {
         trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(filterChanged:)];
     self.protocolFilter.accessibilityLabel = @"프로토콜 필터";
     self.protocolFilter.selectedSegment = 0;
-    NSStackView *filters = [NSStackView stackViewWithViews:@[self.searchField, self.protocolFilter]];
+    self.autoRefreshButton = [NSButton checkboxWithTitle:@"자동 새로고침"
+                                                   target:self action:@selector(autoRefreshChanged:)];
+    self.autoRefreshButton.state = NSControlStateValueOn;
+    [self.autoRefreshButton setContentHuggingPriority:NSLayoutPriorityDefaultHigh
+                                      forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [self.protocolFilter setContentHuggingPriority:NSLayoutPriorityDefaultHigh
+                                     forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView *filters = [NSStackView stackViewWithViews:@[
+        self.searchField, self.protocolFilter, self.autoRefreshButton
+    ]];
     filters.spacing = 10;
     filters.alignment = NSLayoutAttributeCenterY;
 
@@ -156,7 +166,7 @@ typedef NS_ENUM(NSUInteger, PortColumn) {
     [NSApp activateIgnoringOtherApps:YES];
     [self refreshNow:nil];
     self.timer = [NSTimer scheduledTimerWithTimeInterval:2 target:self
-                                                selector:@selector(refreshNow:) userInfo:nil repeats:YES];
+                                                selector:@selector(refreshOnTimer:) userInfo:nil repeats:YES];
 }
 
 - (const Port *)portAtRow:(NSInteger)row
@@ -296,6 +306,19 @@ typedef NS_ENUM(NSUInteger, PortColumn) {
         && process->pid > 1 && process->pid != getpid() && process->identity.pbi_uid == geteuid();
 }
 
+- (void)refreshOnTimer:(NSTimer *)timer
+{
+    if (self.autoRefreshButton.state == NSControlStateValueOn || _terminationCheckAfter)
+        [self refreshNow:timer];
+}
+
+- (void)autoRefreshChanged:(NSButton *)button
+{
+    [self updateStatus];
+    if (button.state == NSControlStateValueOn)
+        [self refreshNow:self.timer];
+}
+
 - (void)refreshNow:(id)sender
 {
     if (sender != self.timer && !_terminationCheckAfter)
@@ -374,10 +397,12 @@ typedef NS_ENUM(NSUInteger, PortColumn) {
             ? @"검색 조건에 맞는 포트가 없습니다."
             : @"표시할 TCP 리스너 또는 UDP 포트가 없습니다.";
     } else {
-        self.status.stringValue = [NSString stringWithFormat:@"%lu/%zu개 항목 · 마지막 갱신 %@ · 2초마다 자동 새로고침",
+        self.status.stringValue = [NSString stringWithFormat:@"%lu/%zu개 항목 · 마지막 갱신 %@ · %@",
             (unsigned long)_visibleRows.count, _snapshot.port_count,
             [NSDateFormatter localizedStringFromDate:_lastRefresh
-             dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterMediumStyle]];
+             dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterMediumStyle],
+            self.autoRefreshButton.state == NSControlStateValueOn
+                ? @"2초마다 자동 새로고침" : @"자동 새로고침 일시정지"];
     }
 }
 

@@ -15,6 +15,16 @@
 @property(nonatomic, strong) NSSegmentedControl *protocolFilter;
 @end
 
+typedef NS_ENUM(NSUInteger, PortColumn) {
+    PortColumnNumber,
+    PortColumnProtocol,
+    PortColumnPID,
+    PortColumnCPU,
+    PortColumnMemory,
+    PortColumnAddress,
+    PortColumnName
+};
+
 @implementation PortManager {
     Snapshot _snapshot;
     NSArray<NSNumber *> *_visibleRows;
@@ -90,9 +100,12 @@
         NSString *header = headers[index];
         NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:header];
         column.title = header;
+        BOOL ascending = index != PortColumnCPU && index != PortColumnMemory;
+        column.sortDescriptorPrototype = [NSSortDescriptor sortDescriptorWithKey:header
+                                                                       ascending:ascending];
         column.width = widths[index];
-        column.minWidth = index == 6 ? 140 : widths[index];
-        column.resizingMask = index == 6 ? NSTableColumnAutoresizingMask : 0;
+        column.minWidth = index == PortColumnName ? 140 : widths[index];
+        column.resizingMask = index == PortColumnName ? NSTableColumnAutoresizingMask : 0;
         [self.table addTableColumn:column];
     }
 
@@ -153,6 +166,53 @@
     return &_snapshot.ports[_visibleRows[row].unsignedIntegerValue];
 }
 
+- (id)sortValueForPort:(const Port *)port column:(PortColumn)column
+{
+    const Process *process;
+    switch (column) {
+        case PortColumnNumber: return @(port->port);
+        case PortColumnProtocol: return [NSString stringWithUTF8String:port->protocol];
+        case PortColumnPID: return @(port->pid);
+        case PortColumnCPU:
+            process = find_process(&_snapshot, port->pid);
+            return process && process->has_cpu_percent ? @(process->cpu_percent) : nil;
+        case PortColumnMemory:
+            process = find_process(&_snapshot, port->pid);
+            return process && process->measured ? @(process->resident_bytes) : nil;
+        case PortColumnAddress: return [NSString stringWithUTF8String:port->address];
+        case PortColumnName: return [NSString stringWithUTF8String:port->name];
+    }
+    return nil;
+}
+
+- (void)sortRows:(NSMutableArray<NSNumber *> *)rows
+{
+    NSSortDescriptor *descriptor = self.table.sortDescriptors.firstObject;
+    if (!descriptor)
+        return;
+    NSInteger column = [self.table columnWithIdentifier:descriptor.key];
+    if (column < 0)
+        return;
+
+    NSMutableDictionary<NSNumber *, id> *values = [NSMutableDictionary dictionary];
+    for (NSNumber *row in rows) {
+        const Port *port = &_snapshot.ports[row.unsignedIntegerValue];
+        values[row] = [self sortValueForPort:port column:(PortColumn)column];
+    }
+
+    [rows sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
+        id first = values[a];
+        id second = values[b];
+        if (!first || !second)
+            return first ? NSOrderedAscending : second ? NSOrderedDescending : [a compare:b];
+        NSComparisonResult order = [first isKindOfClass:NSString.class]
+            ? [first localizedStandardCompare:second] : [first compare:second];
+        if (order == NSOrderedSame)
+            return [a compare:b];
+        return descriptor.ascending ? order : -order;
+    }];
+}
+
 - (void)reloadVisibleRowsWithSelection:(Port)selected identity:(struct proc_bsdinfo)identity
 {
     NSString *query = [self.searchField.stringValue
@@ -160,7 +220,7 @@
     NSInteger segment = self.protocolFilter.selectedSegment;
     const char *protocol = segment == 1 ? "TCP" : segment == 2 ? "UDP" : NULL;
     NSMutableArray<NSNumber *> *rows = [NSMutableArray array];
-    NSInteger selectedRow = -1;
+    NSNumber *selectedIndex = nil;
 
     for (size_t i = 0; i < _snapshot.port_count; i++) {
         const Port *port = &_snapshot.ports[i];
@@ -180,15 +240,17 @@
             const Process *process = find_process(&_snapshot, port->pid);
             if (process && process->identified && process->identity.pbi_start_tvsec == identity.pbi_start_tvsec
                 && process->identity.pbi_start_tvusec == identity.pbi_start_tvusec)
-                selectedRow = (NSInteger)rows.count;
+                selectedIndex = @(i);
         }
         [rows addObject:@(i)];
     }
+    [self sortRows:rows];
+    NSUInteger selectedRow = selectedIndex ? [rows indexOfObject:selectedIndex] : NSNotFound;
     [self.table deselectAll:nil];
     _visibleRows = rows;
     [self.table reloadData];
-    if (selectedRow >= 0)
-        [self.table selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)selectedRow]
+    if (selectedRow != NSNotFound)
+        [self.table selectRowIndexes:[NSIndexSet indexSetWithIndex:selectedRow]
                 byExtendingSelection:NO];
     [self updateStatus];
     [self updateTerminationButton];
@@ -201,6 +263,12 @@
     struct proc_bsdinfo identity = {0};
     [self captureSelection:&selected identity:&identity];
     [self reloadVisibleRowsWithSelection:selected identity:identity];
+}
+
+- (void)tableView:(NSTableView *)tableView sortDescriptorsDidChange:(NSArray<NSSortDescriptor *> *)oldDescriptors
+{
+    (void)oldDescriptors;
+    [self filterChanged:tableView];
 }
 
 - (void)controlTextDidChange:(NSNotification *)notification
@@ -359,21 +427,21 @@
     NSString *value = @"—";
     NSString *name;
     switch (index) {
-        case 0: value = [NSString stringWithFormat:@"%u", port->port]; break;
-        case 1: value = [NSString stringWithUTF8String:port->protocol]; break;
-        case 2: value = [NSString stringWithFormat:@"%d", port->pid]; break;
-        case 3:
+        case PortColumnNumber: value = [NSString stringWithFormat:@"%u", port->port]; break;
+        case PortColumnProtocol: value = [NSString stringWithUTF8String:port->protocol]; break;
+        case PortColumnPID: value = [NSString stringWithFormat:@"%d", port->pid]; break;
+        case PortColumnCPU:
             if (process && process->has_cpu_percent)
                 value = [NSString stringWithFormat:@"%.1f", process->cpu_percent];
             break;
-        case 4:
+        case PortColumnMemory:
             if (process && process->measured)
                 value = [NSString stringWithFormat:@"%.1f", (double)process->resident_bytes / (1024 * 1024)];
             break;
-        case 5:
+        case PortColumnAddress:
             value = [NSString stringWithUTF8String:port->address];
             break;
-        case 6:
+        case PortColumnName:
             name = [NSString stringWithUTF8String:port->name];
             if (name)
                 value = name;
@@ -384,7 +452,7 @@
         cell = [NSTextField labelWithString:@""];
         cell.identifier = column.identifier;
         cell.lineBreakMode = NSLineBreakByTruncatingTail;
-        if (index < 5 && index != 1)
+        if (index < PortColumnAddress && index != PortColumnProtocol)
             cell.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightRegular];
     }
     cell.stringValue = value;

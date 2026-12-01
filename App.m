@@ -9,6 +9,8 @@
 @property(nonatomic, strong) NSTextField *status;
 @property(nonatomic, strong) NSButton *terminateButton;
 @property(nonatomic, strong) NSTimer *timer;
+@property(nonatomic, strong) NSTextField *addressValue;
+@property(nonatomic, strong) NSTextField *pathValue;
 @property(nonatomic, strong) NSSearchField *searchField;
 @property(nonatomic, strong) NSSegmentedControl *protocolFilter;
 @end
@@ -37,14 +39,14 @@
                               action:@selector(terminate:) keyEquivalent:@"q"];
     NSApp.mainMenu = menu;
 
-    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 780, 500)
+    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 880, 520)
                                              styleMask:NSWindowStyleMaskTitled |
                                                        NSWindowStyleMaskClosable |
                                                        NSWindowStyleMaskMiniaturizable |
                                                        NSWindowStyleMaskResizable
                                                backing:NSBackingStoreBuffered defer:NO];
     self.window.title = @"Local Port Manager";
-    self.window.contentMinSize = NSMakeSize(630, 330);
+    self.window.contentMinSize = NSMakeSize(735, 350);
 
     NSTextField *title = [NSTextField labelWithString:@"사용 중인 포트"];
     title.font = [NSFont systemFontOfSize:24 weight:NSFontWeightSemibold];
@@ -82,15 +84,15 @@
     self.table.rowHeight = 25;
     self.table.allowsColumnReordering = NO;
     self.table.columnAutoresizingStyle = NSTableViewLastColumnOnlyAutoresizingStyle;
-    NSArray<NSString *> *headers = @[@"포트", @"프로토콜", @"PID", @"CPU %", @"메모리 (MiB)", @"프로세스"];
-    CGFloat widths[] = {72, 84, 76, 80, 112, 280};
+    NSArray<NSString *> *headers = @[@"포트", @"프로토콜", @"PID", @"CPU %", @"메모리 (MiB)", @"주소", @"프로세스"];
+    CGFloat widths[] = {72, 84, 76, 80, 112, 122, 220};
     for (NSUInteger index = 0; index < headers.count; index++) {
         NSString *header = headers[index];
         NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:header];
         column.title = header;
         column.width = widths[index];
-        column.minWidth = index == 5 ? 140 : widths[index];
-        column.resizingMask = index == 5 ? NSTableColumnAutoresizingMask : 0;
+        column.minWidth = index == 6 ? 140 : widths[index];
+        column.resizingMask = index == 6 ? NSTableColumnAutoresizingMask : 0;
         [self.table addTableColumn:column];
     }
 
@@ -99,18 +101,39 @@
     scroll.hasVerticalScroller = YES;
     scroll.borderType = NSBezelBorder;
 
+    NSTextField *addressLabel = [NSTextField labelWithString:@"바인딩 주소"];
+    NSTextField *pathLabel = [NSTextField labelWithString:@"실행 경로"];
+    addressLabel.textColor = pathLabel.textColor = NSColor.secondaryLabelColor;
+    self.addressValue = [NSTextField labelWithString:@"행을 선택하세요"];
+    self.pathValue = [NSTextField labelWithString:@"—"];
+    for (NSTextField *value in @[self.addressValue, self.pathValue]) {
+        value.selectable = YES;
+        value.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        [value setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                        forOrientation:NSLayoutConstraintOrientationHorizontal];
+    }
+
+    NSGridView *details = [NSGridView gridViewWithViews:@[
+        @[addressLabel, self.addressValue],
+        @[pathLabel, self.pathValue]
+    ]];
+    details.columnSpacing = 12;
+    details.rowSpacing = 5;
+    [details columnAtIndex:1].xPlacement = NSGridCellPlacementFill;
+
     self.status = [NSTextField labelWithString:@"포트 목록을 불러오는 중…"];
     self.status.textColor = NSColor.secondaryLabelColor;
     self.status.lineBreakMode = NSLineBreakByTruncatingTail;
 
     NSView *content = self.window.contentView;
-    NSDictionary *views = @{@"toolbar": toolbar, @"filters": filters, @"scroll": scroll, @"status": self.status};
+    NSDictionary *views = @{@"toolbar": toolbar, @"filters": filters, @"scroll": scroll, @"details": details, @"status": self.status};
     for (NSView *view in views.allValues) {
         view.translatesAutoresizingMaskIntoConstraints = NO;
         [content addSubview:view];
     }
     for (NSString *format in @[@"H:|-20-[toolbar]-20-|", @"H:|-20-[filters]-20-|", @"H:|-20-[scroll]-20-|",
-                               @"H:|-20-[status]-20-|", @"V:|-18-[toolbar]-12-[filters]-10-[scroll]-12-[status]-14-|"]) {
+                               @"H:|-20-[details]-20-|", @"H:|-20-[status]-20-|",
+                               @"V:|-18-[toolbar]-12-[filters]-10-[scroll]-12-[details]-10-[status]-14-|"]) {
         [NSLayoutConstraint activateConstraints:
             [NSLayoutConstraint constraintsWithVisualFormat:format options:0 metrics:nil views:views]];
     }
@@ -152,7 +175,8 @@
                 continue;
         }
         if (selected.pid > 0 && port->pid == selected.pid && port->port == selected.port
-            && strcmp(port->protocol, selected.protocol) == 0) {
+            && strcmp(port->protocol, selected.protocol) == 0
+            && strcmp(port->address, selected.address) == 0) {
             const Process *process = find_process(&_snapshot, port->pid);
             if (process && process->identified && process->identity.pbi_start_tvsec == identity.pbi_start_tvsec
                 && process->identity.pbi_start_tvusec == identity.pbi_start_tvusec)
@@ -295,9 +319,33 @@
     return (NSInteger)_visibleRows.count;
 }
 
+- (void)updatePortDetails
+{
+    const Port *port = [self portAtRow:self.table.selectedRow];
+    self.addressValue.stringValue = @"행을 선택하세요";
+    self.pathValue.stringValue = @"—";
+    self.pathValue.toolTip = nil;
+    if (!port)
+        return;
+
+    NSString *address = [NSString stringWithUTF8String:port->address];
+    BOOL ipv6 = strchr(port->address, ':') != NULL;
+    self.addressValue.stringValue = [NSString stringWithFormat:ipv6 ? @"[%@]:%u" : @"%@:%u",
+                                     address, port->port];
+
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    const Process *process = find_process(&_snapshot, port->pid);
+    NSString *executable = process_executable_path(process, path, sizeof(path))
+        ? [[NSFileManager defaultManager] stringWithFileSystemRepresentation:path length:strlen(path)]
+        : nil;
+    self.pathValue.stringValue = executable ? executable : @"실행 경로를 확인할 수 없습니다.";
+    self.pathValue.toolTip = executable;
+}
+
 - (void)tableViewSelectionDidChange:(NSNotification *)notification
 {
     (void)notification;
+    [self updatePortDetails];
     [self updateTerminationButton];
 }
 
@@ -323,6 +371,9 @@
                 value = [NSString stringWithFormat:@"%.1f", (double)process->resident_bytes / (1024 * 1024)];
             break;
         case 5:
+            value = [NSString stringWithUTF8String:port->address];
+            break;
+        case 6:
             name = [NSString stringWithUTF8String:port->name];
             if (name)
                 value = name;
@@ -333,7 +384,7 @@
         cell = [NSTextField labelWithString:@""];
         cell.identifier = column.identifier;
         cell.lineBreakMode = NSLineBreakByTruncatingTail;
-        if (index != 1 && index != 5)
+        if (index < 5 && index != 1)
             cell.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightRegular];
     }
     cell.stringValue = value;

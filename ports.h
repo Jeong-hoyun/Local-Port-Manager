@@ -23,6 +23,7 @@ typedef struct {
     const char *protocol;
     pid_t pid;
     char name[128];
+    char address[128];
 } Port;
 
 typedef struct {
@@ -45,6 +46,7 @@ bool collect_snapshot(const Snapshot *previous, Snapshot *result);
 bool refresh(Snapshot *snapshot);
 void release_snapshot(Snapshot *snapshot);
 const Process *find_process(const Snapshot *snapshot, pid_t pid);
+bool process_executable_path(const Process *process, char *path, size_t size);
 bool terminate_process(const Process *process, long pid, char *message, size_t size);
 
 #endif

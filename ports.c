@@ -89,6 +89,7 @@ static bool collect_ports(Snapshot *snapshot, char *const arguments[], const cha
     char *line = NULL;
     size_t capacity = 0;
     Port port = {.protocol = protocol};
+    const char *wildcard = "*";
 
     while (getline(&line, &capacity, stream) >= 0) {
         line[strcspn(line, "\n")] = '\0';
@@ -99,6 +100,15 @@ static bool collect_ports(Snapshot *snapshot, char *const arguments[], const cha
             break;
         case 'c':
             snprintf(port.name, sizeof(port.name), "%s", line + 1);
+            break;
+        case 'f':
+            wildcard = "*";
+            break;
+        case 't':
+            if (strcmp(line + 1, "IPv4") == 0)
+                wildcard = "0.0.0.0";
+            else if (strcmp(line + 1, "IPv6") == 0)
+                wildcard = "::";
             break;
         case 'n': {
             char *peer = strstr(line + 1, "->");
@@ -112,7 +122,18 @@ static bool collect_ports(Snapshot *snapshot, char *const arguments[], const cha
             char *end;
             unsigned long number = strtoul(separator + 1, &end, 10);
             if (*end == '\0' && number > 0 && number <= 65535) {
+                *separator = '\0';
+                const char *address = line + 1;
+                if (strcmp(address, "*") == 0) {
+                    address = wildcard;
+                } else if (*address == '[' && separator > address && separator[-1] == ']') {
+                    separator[-1] = '\0';
+                    address++;
+                }
+                if (!*address || strlen(address) >= sizeof(port.address))
+                    break;
                 port.port = (unsigned)number;
+                strcpy(port.address, address);
                 append_port(snapshot, port);
             }
             break;
@@ -135,7 +156,9 @@ static int compare_ports(const void *left, const void *right)
     int protocol = strcmp(a->protocol, b->protocol);
     if (protocol != 0)
         return protocol;
-    return (a->pid > b->pid) - (a->pid < b->pid);
+    if (a->pid != b->pid)
+        return a->pid < b->pid ? -1 : 1;
+    return strcmp(a->address, b->address);
 }
 
 const Process *find_process(const Snapshot *snapshot, pid_t pid)
@@ -198,8 +221,8 @@ void release_snapshot(Snapshot *snapshot)
 bool collect_snapshot(const Snapshot *previous, Snapshot *result)
 {
     Snapshot next = {0};
-    char *tcp[] = {"/usr/sbin/lsof", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpcn", NULL};
-    char *udp[] = {"/usr/sbin/lsof", "-nP", "-a", "-iUDP", "-Fpcn", NULL};
+    char *tcp[] = {"/usr/sbin/lsof", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpctn", NULL};
+    char *udp[] = {"/usr/sbin/lsof", "-nP", "-a", "-iUDP", "-Fpctn", NULL};
     if (!collect_ports(&next, tcp, "TCP") || !collect_ports(&next, udp, "UDP")) {
         release_snapshot(&next);
         return false;
@@ -264,6 +287,17 @@ PortOccupancy port_occupancy(const Snapshot *snapshot, const Port *port, const P
             occupancy = PORT_USED_BY_OTHER;
     }
     return occupancy;
+}
+
+bool process_executable_path(const Process *process, char *path, size_t size)
+{
+    if (!process || !process->identified || size < PROC_PIDPATHINFO_MAXSIZE || size > UINT32_MAX)
+        return false;
+
+    struct proc_bsdinfo current;
+    return identify(process->pid, &current) && same_process(&process->identity, &current)
+        && proc_pidpath(process->pid, path, (uint32_t)size) > 0
+        && identify(process->pid, &current) && same_process(&process->identity, &current);
 }
 
 bool terminate_process(const Process *process, long pid, char *message, size_t size)

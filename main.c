@@ -15,7 +15,7 @@ static void display(const Snapshot *snapshot, bool interactive, const char *mess
 {
     if (interactive)
         printf("\033[H\033[2J");
-    printf("%-7s %-5s %-8s %8s %12s  %s\n", "PORT", "PROTO", "PID", "CPU %", "MEM MiB", "PROCESS");
+    printf("%-7s %-5s %-8s %8s %12s  %-18s %s\n", "PORT", "PROTO", "PID", "CPU %", "MEM MiB", "ADDRESS", "PROCESS");
     for (size_t i = 0; i < snapshot->port_count; i++) {
         const Port *port = &snapshot->ports[i];
         const Process *process = find_process(snapshot, port->pid);
@@ -28,7 +28,7 @@ static void display(const Snapshot *snapshot, bool interactive, const char *mess
             printf("%12.1f  ", (double)process->resident_bytes / (1024.0 * 1024.0));
         else
             printf("%12s  ", "-");
-        puts(port->name);
+        printf("%-18s %s\n", port->address, port->name);
     }
     if (snapshot->port_count == 0)
         puts("No visible TCP listeners or bound UDP ports.");

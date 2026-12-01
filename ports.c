@@ -244,6 +244,28 @@ bool refresh(Snapshot *snapshot)
     return true;
 }
 
+PortOccupancy port_occupancy(const Snapshot *snapshot, const Port *port, const Process *target)
+{
+    PortOccupancy occupancy = PORT_NOT_LISTED;
+    for (size_t i = 0; i < snapshot->port_count; i++) {
+        const Port *current = &snapshot->ports[i];
+        if (current->port != port->port || strcmp(current->protocol, port->protocol) != 0)
+            continue;
+        if (current->pid == target->pid) {
+            const Process *owner = find_process(snapshot, current->pid);
+            if (owner && owner->identified && same_process(&owner->identity, &target->identity))
+                return PORT_USED_BY_TARGET;
+            if (!owner || !owner->identified) {
+                occupancy = PORT_OWNER_UNVERIFIED;
+                continue;
+            }
+        }
+        if (occupancy != PORT_OWNER_UNVERIFIED)
+            occupancy = PORT_USED_BY_OTHER;
+    }
+    return occupancy;
+}
+
 bool terminate_process(const Process *process, long pid, char *message, size_t size)
 {
     if (pid <= 1 || pid > INT_MAX || pid == getpid()) {

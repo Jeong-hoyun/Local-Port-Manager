@@ -18,6 +18,9 @@
     BOOL _refreshInProgress;
     BOOL _refreshRequested;
     NSDate *_lastRefresh;
+    Port _terminationPort;
+    Process _terminationTarget;
+    NSTimeInterval _terminationCheckAfter;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification
@@ -110,13 +113,13 @@
     NSInteger row = self.table.selectedRow;
     const Process *process = row >= 0 && (size_t)row < _snapshot.port_count
         ? find_process(&_snapshot, _snapshot.ports[row].pid) : NULL;
-    self.terminateButton.enabled = !_readFailed && process && process->identified
+    self.terminateButton.enabled = !_readFailed && !_terminationCheckAfter && process && process->identified
         && process->pid > 1 && process->pid != getpid() && process->identity.pbi_uid == geteuid();
 }
 
 - (void)refreshNow:(id)sender
 {
-    if (sender != self.timer)
+    if (sender != self.timer && !_terminationCheckAfter)
         _actionMessage = nil;
 
     if (_refreshInProgress) {
@@ -125,6 +128,7 @@
         return;
     }
     _refreshInProgress = YES;
+    NSTimeInterval startedAt = NSProcessInfo.processInfo.systemUptime;
 
     NSData *samples = [NSData dataWithBytes:_snapshot.processes
                                      length:_snapshot.process_count * sizeof(Process)];
@@ -134,14 +138,16 @@
         Snapshot next = {0};
         BOOL success = collect_snapshot(&previous, &next);
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self finishRefresh:next success:success];
+            [self finishRefresh:next success:success startedAt:startedAt];
         });
     });
 }
 
-- (void)finishRefresh:(Snapshot)next success:(BOOL)success
+- (void)finishRefresh:(Snapshot)next success:(BOOL)success startedAt:(NSTimeInterval)startedAt
 {
     _refreshInProgress = NO;
+    if (_terminationCheckAfter && startedAt >= _terminationCheckAfter)
+        [self reportTerminationInSnapshot:next success:success];
     [self applyRefresh:next success:success];
     if (_refreshRequested) {
         _refreshRequested = NO;
@@ -165,11 +171,13 @@
 
     _readFailed = !success;
     if (_readFailed) {
-        self.status.stringValue = _lastRefresh
+        NSString *failure = _lastRefresh
             ? [NSString stringWithFormat:@"새로고침 실패 · 마지막 성공 %@",
                [NSDateFormatter localizedStringFromDate:_lastRefresh
                 dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterMediumStyle]]
             : @"포트 목록을 불러오지 못했습니다. 새로고침을 눌러 다시 시도하세요.";
+        self.status.stringValue = _actionMessage
+            ? [NSString stringWithFormat:@"%@ · %@", _actionMessage, failure] : failure;
         [self updateTerminationButton];
         return;
     }
@@ -251,6 +259,31 @@
     return cell;
 }
 
+- (void)reportTerminationInSnapshot:(Snapshot)snapshot success:(BOOL)success
+{
+    _terminationCheckAfter = 0;
+    NSString *result = @"조회 실패로 해제 여부를 확인할 수 없습니다.";
+    if (success) {
+        switch (port_occupancy(&snapshot, &_terminationPort, &_terminationTarget)) {
+            case PORT_NOT_LISTED:
+                result = @"포트 목록에서 해제됨을 확인했습니다.";
+                break;
+            case PORT_USED_BY_TARGET:
+                result = [NSString stringWithFormat:@"기존 프로세스(PID %d)가 계속 사용 중입니다.",
+                          _terminationTarget.pid];
+                break;
+            case PORT_USED_BY_OTHER:
+                result = @"다른 프로세스가 사용 중입니다.";
+                break;
+            case PORT_OWNER_UNVERIFIED:
+                result = @"사용 중이지만 프로세스의 동일 여부를 확인할 수 없습니다.";
+                break;
+        }
+    }
+    _actionMessage = [NSString stringWithFormat:@"%s %u · %@", _terminationPort.protocol,
+                      _terminationPort.port, result];
+}
+
 - (void)confirmTermination:(id)sender
 {
     (void)sender;
@@ -278,10 +311,16 @@
             return;
         char message[160];
         if (terminate_process(&target, target.pid, message, sizeof(message))) {
-            self->_actionMessage = [NSString stringWithFormat:@"PID %d에 종료 요청을 보냈습니다.", target.pid];
+            self->_terminationPort = port;
+            self->_terminationTarget = target;
+            self->_terminationCheckAfter = NSProcessInfo.processInfo.systemUptime + 3;
+            self->_actionMessage = [NSString stringWithFormat:@"%s %u · 종료 요청을 보냈습니다. 해제 여부 확인 중…",
+                                    port.protocol, port.port];
         } else {
             self->_actionMessage = [NSString stringWithFormat:@"PID %d 종료 실패 · %s", target.pid, message];
         }
+        self.status.stringValue = self->_actionMessage;
+        [self updateTerminationButton];
         if (self->_refreshInProgress)
             self->_refreshRequested = YES;
         else

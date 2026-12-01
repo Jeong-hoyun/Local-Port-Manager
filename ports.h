@@ -33,6 +33,14 @@ typedef struct {
     size_t process_count;
 } Snapshot;
 
+typedef enum {
+    PORT_NOT_LISTED,
+    PORT_USED_BY_TARGET,
+    PORT_USED_BY_OTHER,
+    PORT_OWNER_UNVERIFIED
+} PortOccupancy;
+
+PortOccupancy port_occupancy(const Snapshot *snapshot, const Port *port, const Process *target);
 bool collect_snapshot(const Snapshot *previous, Snapshot *result);
 bool refresh(Snapshot *snapshot);
 void release_snapshot(Snapshot *snapshot);

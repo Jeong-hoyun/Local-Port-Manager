@@ -6,6 +6,8 @@
 
 macOS Command Line Tools의 C 컴파일러와 `make`가 필요합니다.
 
+Finder에서 `Local Port Manager.command`를 더블클릭하면 Terminal에서 포트 관리자가 열립니다. 실행 파일이 없거나 소스가 변경된 경우 시작할 때 자동으로 빌드합니다.
+
 터미널에서 직접 실행하려면 다음 명령을 사용하세요.
 
 ```sh

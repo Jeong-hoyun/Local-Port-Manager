@@ -36,3 +36,5 @@ CPU 사용률은 두 샘플 사이에 프로세스가 사용한 CPU 시간으로
 ## 테스트
 
 Python 3가 설치된 macOS에서 `make test`를 실행하면 포트 점유 판정과 PID 재사용을 검증합니다. 루프백 소켓을 열 수 있는 환경에서는 실제 TCP·UDP 목록 조회, SIGTERM 종료, 포트 해제와 재점유, SIGTERM을 무시하는 프로세스도 검증합니다. 소켓 사용이 제한된 환경에서는 실제 소켓 테스트를 건너뜁니다. 실제 소켓 테스트가 필수인 환경에서는 `REQUIRE_LIVE_TESTS=1 make test`를 사용하세요.
+
+GitHub Actions는 `main`으로의 푸시와 PR에서 Apple Silicon 및 Intel macOS 빌드, 앱 번들 검증, 실제 루프백 소켓 테스트를 실행합니다.

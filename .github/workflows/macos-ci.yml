@@ -1,0 +1,42 @@
+name: macOS CI
+
+'on':
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build and test (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    env:
+      CFLAGS: -O2 -Wall -Wextra -Wpedantic -Werror
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build app and CLI
+        run: make all
+
+      - name: Verify app bundle and smoke-test CLI
+        run: |
+          plutil -lint 'Local Port Manager.app/Contents/Info.plist'
+          codesign --verify --strict 'Local Port Manager.app'
+          ./port-manager --once
+
+      - name: Run tests with live loopback sockets
+        env:
+          REQUIRE_LIVE_TESTS: '1'
+        run: make test

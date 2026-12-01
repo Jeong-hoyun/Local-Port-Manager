@@ -1,2 +1,5 @@
 /port-manager
 .DS_Store
+
+/Local Port Manager.app/
+/ports.o

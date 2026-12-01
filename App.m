@@ -3,16 +3,19 @@
 #include <unistd.h>
 #include "ports.h"
 
-@interface PortManager : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate>
+@interface PortManager : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate>
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) NSTableView *table;
 @property(nonatomic, strong) NSTextField *status;
 @property(nonatomic, strong) NSButton *terminateButton;
 @property(nonatomic, strong) NSTimer *timer;
+@property(nonatomic, strong) NSSearchField *searchField;
+@property(nonatomic, strong) NSSegmentedControl *protocolFilter;
 @end
 
 @implementation PortManager {
     Snapshot _snapshot;
+    NSArray<NSNumber *> *_visibleRows;
     NSString *_actionMessage;
     BOOL _readFailed;
     BOOL _refreshInProgress;
@@ -59,6 +62,18 @@
     toolbar.spacing = 10;
     toolbar.alignment = NSLayoutAttributeCenterY;
 
+    self.searchField = [[NSSearchField alloc] init];
+    self.searchField.placeholderString = @"포트, PID 또는 프로세스 이름";
+    self.searchField.accessibilityLabel = @"포트, PID 또는 프로세스 이름 검색";
+    self.searchField.delegate = self;
+    self.protocolFilter = [NSSegmentedControl segmentedControlWithLabels:@[@"전체", @"TCP", @"UDP"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(filterChanged:)];
+    self.protocolFilter.accessibilityLabel = @"프로토콜 필터";
+    self.protocolFilter.selectedSegment = 0;
+    NSStackView *filters = [NSStackView stackViewWithViews:@[self.searchField, self.protocolFilter]];
+    filters.spacing = 10;
+    filters.alignment = NSLayoutAttributeCenterY;
+
     self.table = [[NSTableView alloc] init];
     self.table.headerView = [[NSTableHeaderView alloc] init];
     self.table.dataSource = self;
@@ -89,13 +104,13 @@
     self.status.lineBreakMode = NSLineBreakByTruncatingTail;
 
     NSView *content = self.window.contentView;
-    NSDictionary *views = @{@"toolbar": toolbar, @"scroll": scroll, @"status": self.status};
+    NSDictionary *views = @{@"toolbar": toolbar, @"filters": filters, @"scroll": scroll, @"status": self.status};
     for (NSView *view in views.allValues) {
         view.translatesAutoresizingMaskIntoConstraints = NO;
         [content addSubview:view];
     }
-    for (NSString *format in @[@"H:|-20-[toolbar]-20-|", @"H:|-20-[scroll]-20-|",
-                               @"H:|-20-[status]-20-|", @"V:|-18-[toolbar]-14-[scroll]-12-[status]-14-|"]) {
+    for (NSString *format in @[@"H:|-20-[toolbar]-20-|", @"H:|-20-[filters]-20-|", @"H:|-20-[scroll]-20-|",
+                               @"H:|-20-[status]-20-|", @"V:|-18-[toolbar]-12-[filters]-10-[scroll]-12-[status]-14-|"]) {
         [NSLayoutConstraint activateConstraints:
             [NSLayoutConstraint constraintsWithVisualFormat:format options:0 metrics:nil views:views]];
     }
@@ -108,11 +123,83 @@
                                                 selector:@selector(refreshNow:) userInfo:nil repeats:YES];
 }
 
+- (const Port *)portAtRow:(NSInteger)row
+{
+    if (row < 0 || (NSUInteger)row >= _visibleRows.count)
+        return NULL;
+    return &_snapshot.ports[_visibleRows[row].unsignedIntegerValue];
+}
+
+- (void)reloadVisibleRowsWithSelection:(Port)selected identity:(struct proc_bsdinfo)identity
+{
+    NSString *query = [self.searchField.stringValue
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSInteger segment = self.protocolFilter.selectedSegment;
+    const char *protocol = segment == 1 ? "TCP" : segment == 2 ? "UDP" : NULL;
+    NSMutableArray<NSNumber *> *rows = [NSMutableArray array];
+    NSInteger selectedRow = -1;
+
+    for (size_t i = 0; i < _snapshot.port_count; i++) {
+        const Port *port = &_snapshot.ports[i];
+        if (protocol && strcmp(protocol, port->protocol) != 0)
+            continue;
+        if (query.length > 0) {
+            NSString *number = [NSString stringWithFormat:@"%u", port->port];
+            NSString *pid = [NSString stringWithFormat:@"%d", port->pid];
+            NSString *name = [NSString stringWithUTF8String:port->name];
+            if (![number containsString:query] && ![pid containsString:query]
+                && !(name && [name localizedCaseInsensitiveContainsString:query]))
+                continue;
+        }
+        if (selected.pid > 0 && port->pid == selected.pid && port->port == selected.port
+            && strcmp(port->protocol, selected.protocol) == 0) {
+            const Process *process = find_process(&_snapshot, port->pid);
+            if (process && process->identified && process->identity.pbi_start_tvsec == identity.pbi_start_tvsec
+                && process->identity.pbi_start_tvusec == identity.pbi_start_tvusec)
+                selectedRow = (NSInteger)rows.count;
+        }
+        [rows addObject:@(i)];
+    }
+    [self.table deselectAll:nil];
+    _visibleRows = rows;
+    [self.table reloadData];
+    if (selectedRow >= 0)
+        [self.table selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)selectedRow]
+                byExtendingSelection:NO];
+    [self updateStatus];
+    [self updateTerminationButton];
+}
+
+- (void)filterChanged:(id)sender
+{
+    (void)sender;
+    Port selected = {0};
+    struct proc_bsdinfo identity = {0};
+    [self captureSelection:&selected identity:&identity];
+    [self reloadVisibleRowsWithSelection:selected identity:identity];
+}
+
+- (void)controlTextDidChange:(NSNotification *)notification
+{
+    [self filterChanged:notification.object];
+}
+
+- (void)captureSelection:(Port *)selected identity:(struct proc_bsdinfo *)identity
+{
+    const Port *port = [self portAtRow:self.table.selectedRow];
+    if (!port)
+        return;
+    const Process *process = find_process(&_snapshot, port->pid);
+    if (process && process->identified) {
+        *selected = *port;
+        *identity = process->identity;
+    }
+}
+
 - (void)updateTerminationButton
 {
-    NSInteger row = self.table.selectedRow;
-    const Process *process = row >= 0 && (size_t)row < _snapshot.port_count
-        ? find_process(&_snapshot, _snapshot.ports[row].pid) : NULL;
+    const Port *port = [self portAtRow:self.table.selectedRow];
+    const Process *process = port ? find_process(&_snapshot, port->pid) : NULL;
     self.terminateButton.enabled = !_readFailed && !_terminationCheckAfter && process && process->identified
         && process->pid > 1 && process->pid != getpid() && process->identity.pbi_uid == geteuid();
 }
@@ -159,17 +246,22 @@
 {
     Port selected = {0};
     struct proc_bsdinfo identity = {0};
-    NSInteger row = self.table.selectedRow;
-    if (row >= 0 && (size_t)row < _snapshot.port_count) {
-        selected = _snapshot.ports[row];
-        const Process *process = find_process(&_snapshot, selected.pid);
-        if (process && process->identified)
-            identity = process->identity;
-        else
-            selected.pid = 0;
-    }
-
+    [self captureSelection:&selected identity:&identity];
     _readFailed = !success;
+    if (success) {
+        _lastRefresh = [NSDate date];
+        [self.table deselectAll:nil];
+        release_snapshot(&_snapshot);
+        _snapshot = next;
+        [self reloadVisibleRowsWithSelection:selected identity:identity];
+    } else {
+        [self updateStatus];
+        [self updateTerminationButton];
+    }
+}
+
+- (void)updateStatus
+{
     if (_readFailed) {
         NSString *failure = _lastRefresh
             ? [NSString stringWithFormat:@"새로고침 실패 · 마지막 성공 %@",
@@ -178,42 +270,29 @@
             : @"포트 목록을 불러오지 못했습니다. 새로고침을 눌러 다시 시도하세요.";
         self.status.stringValue = _actionMessage
             ? [NSString stringWithFormat:@"%@ · %@", _actionMessage, failure] : failure;
-        [self updateTerminationButton];
         return;
     }
 
-    _lastRefresh = [NSDate date];
-    [self.table deselectAll:nil];
-    release_snapshot(&_snapshot);
-    _snapshot = next;
-    [self.table reloadData];
-    if (selected.pid > 0) {
-        const Process *process = find_process(&_snapshot, selected.pid);
-        if (process && process->identified && process->identity.pbi_start_tvsec == identity.pbi_start_tvsec
-            && process->identity.pbi_start_tvusec == identity.pbi_start_tvusec) {
-            for (size_t i = 0; i < _snapshot.port_count; i++) {
-                Port port = _snapshot.ports[i];
-                if (port.pid == selected.pid && port.port == selected.port
-                    && strcmp(port.protocol, selected.protocol) == 0) {
-                    [self.table selectRowIndexes:[NSIndexSet indexSetWithIndex:i] byExtendingSelection:NO];
-                    break;
-                }
-            }
-        }
+    if (_actionMessage) {
+        self.status.stringValue = _actionMessage;
+    } else if (!_lastRefresh) {
+        self.status.stringValue = @"포트 목록을 불러오는 중…";
+    } else if (_visibleRows.count == 0) {
+        self.status.stringValue = _snapshot.port_count
+            ? @"검색 조건에 맞는 포트가 없습니다."
+            : @"표시할 TCP 리스너 또는 UDP 포트가 없습니다.";
+    } else {
+        self.status.stringValue = [NSString stringWithFormat:@"%lu/%zu개 항목 · 마지막 갱신 %@ · 2초마다 자동 새로고침",
+            (unsigned long)_visibleRows.count, _snapshot.port_count,
+            [NSDateFormatter localizedStringFromDate:_lastRefresh
+             dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterMediumStyle]];
     }
-
-    self.status.stringValue = _actionMessage ? _actionMessage : (_snapshot.port_count
-        ? [NSString stringWithFormat:@"%zu개 항목 · 마지막 갱신 %@ · 2초마다 자동 새로고침", _snapshot.port_count,
-           [NSDateFormatter localizedStringFromDate:_lastRefresh
-            dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterMediumStyle]]
-        : @"표시할 TCP 리스너 또는 UDP 포트가 없습니다.");
-    [self updateTerminationButton];
 }
 
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView
 {
     (void)tableView;
-    return (NSInteger)_snapshot.port_count;
+    return (NSInteger)_visibleRows.count;
 }
 
 - (void)tableViewSelectionDidChange:(NSNotification *)notification
@@ -224,15 +303,17 @@
 
 - (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)column row:(NSInteger)row
 {
-    Port port = _snapshot.ports[row];
-    const Process *process = find_process(&_snapshot, port.pid);
+    const Port *port = [self portAtRow:row];
+    if (!port)
+        return nil;
+    const Process *process = find_process(&_snapshot, port->pid);
     NSUInteger index = [tableView.tableColumns indexOfObjectIdenticalTo:column];
     NSString *value = @"—";
     NSString *name;
     switch (index) {
-        case 0: value = [NSString stringWithFormat:@"%u", port.port]; break;
-        case 1: value = [NSString stringWithUTF8String:port.protocol]; break;
-        case 2: value = [NSString stringWithFormat:@"%d", port.pid]; break;
+        case 0: value = [NSString stringWithFormat:@"%u", port->port]; break;
+        case 1: value = [NSString stringWithUTF8String:port->protocol]; break;
+        case 2: value = [NSString stringWithFormat:@"%d", port->pid]; break;
         case 3:
             if (process && process->has_cpu_percent)
                 value = [NSString stringWithFormat:@"%.1f", process->cpu_percent];
@@ -242,7 +323,7 @@
                 value = [NSString stringWithFormat:@"%.1f", (double)process->resident_bytes / (1024 * 1024)];
             break;
         case 5:
-            name = [NSString stringWithUTF8String:port.name];
+            name = [NSString stringWithUTF8String:port->name];
             if (name)
                 value = name;
             break;
@@ -287,11 +368,11 @@
 - (void)confirmTermination:(id)sender
 {
     (void)sender;
-    NSInteger row = self.table.selectedRow;
-    if (!self.terminateButton.enabled || row < 0 || (size_t)row >= _snapshot.port_count)
+    const Port *selected = [self portAtRow:self.table.selectedRow];
+    if (!self.terminateButton.enabled || !selected)
         return;
 
-    Port port = _snapshot.ports[row];
+    Port port = *selected;
     const Process *process = find_process(&_snapshot, port.pid);
     if (!process)
         return;

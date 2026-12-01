@@ -8,6 +8,7 @@
 @property(nonatomic, strong) NSTableView *table;
 @property(nonatomic, strong) NSTextField *status;
 @property(nonatomic, strong) NSButton *terminateButton;
+@property(nonatomic, strong) NSButton *detailsCopyButton;
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic, strong) NSButton *autoRefreshButton;
 @property(nonatomic, strong) NSTextField *addressValue;
@@ -30,6 +31,7 @@ typedef NS_ENUM(NSUInteger, PortColumn) {
     Snapshot _snapshot;
     NSArray<NSNumber *> *_visibleRows;
     NSString *_actionMessage;
+    NSString *_selectedExecutable;
     BOOL _readFailed;
     BOOL _refreshInProgress;
     BOOL _refreshRequested;
@@ -69,9 +71,12 @@ typedef NS_ENUM(NSUInteger, PortColumn) {
     self.terminateButton = [NSButton buttonWithTitle:@"프로세스 종료…"
                                                target:self action:@selector(confirmTermination:)];
     self.terminateButton.enabled = NO;
+    self.detailsCopyButton = [NSButton buttonWithTitle:@"포트 정보 복사"
+                                               target:self action:@selector(copyPortDetails:)];
+    self.detailsCopyButton.enabled = NO;
 
     NSStackView *toolbar = [NSStackView stackViewWithViews:@[title, [NSView new],
-                                                              refreshButton, self.terminateButton]];
+                                                              refreshButton, self.detailsCopyButton, self.terminateButton]];
     toolbar.spacing = 10;
     toolbar.alignment = NSLayoutAttributeCenterY;
 
@@ -415,6 +420,8 @@ typedef NS_ENUM(NSUInteger, PortColumn) {
 - (void)updatePortDetails
 {
     const Port *port = [self portAtRow:self.table.selectedRow];
+    self.detailsCopyButton.enabled = port != NULL;
+    _selectedExecutable = nil;
     self.addressValue.stringValue = @"행을 선택하세요";
     self.pathValue.stringValue = @"—";
     self.pathValue.toolTip = nil;
@@ -428,11 +435,33 @@ typedef NS_ENUM(NSUInteger, PortColumn) {
 
     char path[PROC_PIDPATHINFO_MAXSIZE];
     const Process *process = find_process(&_snapshot, port->pid);
-    NSString *executable = process_executable_path(process, path, sizeof(path))
+    _selectedExecutable = process_executable_path(process, path, sizeof(path))
         ? [[NSFileManager defaultManager] stringWithFileSystemRepresentation:path length:strlen(path)]
         : nil;
-    self.pathValue.stringValue = executable ? executable : @"실행 경로를 확인할 수 없습니다.";
-    self.pathValue.toolTip = executable;
+    self.pathValue.stringValue = _selectedExecutable ? _selectedExecutable : @"실행 경로를 확인할 수 없습니다.";
+    self.pathValue.toolTip = _selectedExecutable;
+}
+
+- (void)copyPortDetails:(id)sender
+{
+    (void)sender;
+    const Port *port = [self portAtRow:self.table.selectedRow];
+    if (!port)
+        return;
+
+    NSString *name = [NSString stringWithUTF8String:port->name];
+    NSMutableString *text = [NSMutableString stringWithFormat:@"%s %@\n프로세스: %@ (PID %d)",
+        port->protocol, self.addressValue.stringValue, name ? name : @"—", port->pid];
+    if (_selectedExecutable)
+        [text appendFormat:@"\n실행 경로: %@", _selectedExecutable];
+
+    NSPasteboard *clipboard = NSPasteboard.generalPasteboard;
+    [clipboard clearContents];
+    BOOL copied = [clipboard setString:text forType:NSPasteboardTypeString];
+    if (!_terminationCheckAfter) {
+        self.status.stringValue = copied ? @"포트 정보를 복사했습니다."
+                                        : @"포트 정보를 복사할 수 없습니다.";
+    }
 }
 
 - (void)tableViewSelectionDidChange:(NSNotification *)notification

@@ -27,6 +27,13 @@ typedef NS_ENUM(NSUInteger, PortColumn) {
     PortColumnName
 };
 
+static BOOL matchesPort(const Port *first, const Port *second)
+{
+    return first->port == second->port && first->pid == second->pid
+        && strcmp(first->protocol, second->protocol) == 0
+        && strcmp(first->address, second->address) == 0;
+}
+
 @implementation PortManager {
     Snapshot _snapshot;
     NSArray<NSNumber *> *_visibleRows;
@@ -228,7 +235,21 @@ typedef NS_ENUM(NSUInteger, PortColumn) {
     }];
 }
 
+- (BOOL)rowsMatch:(NSArray<NSNumber *> *)rows previousSnapshot:(const Snapshot *)previous
+{
+    if (rows.count != _visibleRows.count)
+        return NO;
+    for (NSUInteger i = 0; i < rows.count; i++) {
+        const Port *oldPort = &previous->ports[_visibleRows[i].unsignedIntegerValue];
+        const Port *newPort = &_snapshot.ports[rows[i].unsignedIntegerValue];
+        if (!matchesPort(oldPort, newPort) || strcmp(oldPort->name, newPort->name) != 0)
+            return NO;
+    }
+    return YES;
+}
+
 - (void)reloadVisibleRowsWithSelection:(Port)selected identity:(struct proc_bsdinfo)identity
+                     previousSnapshot:(const Snapshot *)previous
 {
     NSString *query = [self.searchField.stringValue
         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -249,9 +270,7 @@ typedef NS_ENUM(NSUInteger, PortColumn) {
                 && !(name && [name localizedCaseInsensitiveContainsString:query]))
                 continue;
         }
-        if (selected.pid > 0 && port->pid == selected.pid && port->port == selected.port
-            && strcmp(port->protocol, selected.protocol) == 0
-            && strcmp(port->address, selected.address) == 0) {
+        if (selected.pid > 0 && matchesPort(port, &selected)) {
             const Process *process = find_process(&_snapshot, port->pid);
             if (process && process->identified && process->identity.pbi_start_tvsec == identity.pbi_start_tvsec
                 && process->identity.pbi_start_tvusec == identity.pbi_start_tvusec)
@@ -261,12 +280,23 @@ typedef NS_ENUM(NSUInteger, PortColumn) {
     }
     [self sortRows:rows];
     NSUInteger selectedRow = selectedIndex ? [rows indexOfObject:selectedIndex] : NSNotFound;
-    [self.table deselectAll:nil];
+    BOOL sameRows = [self rowsMatch:rows previousSnapshot:previous];
     _visibleRows = rows;
-    [self.table reloadData];
-    if (selectedRow != NSNotFound)
-        [self.table selectRowIndexes:[NSIndexSet indexSetWithIndex:selectedRow]
-                byExtendingSelection:NO];
+    if (!sameRows) {
+        [self.table reloadData];
+    } else if (previous != &_snapshot && rows.count > 0) {
+        NSIndexSet *indices = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, rows.count)];
+        NSIndexSet *metrics = [NSIndexSet indexSetWithIndexesInRange:
+                              NSMakeRange(PortColumnCPU, PortColumnMemory - PortColumnCPU + 1)];
+        [self.table reloadDataForRowIndexes:indices columnIndexes:metrics];
+    }
+
+    NSIndexSet *selection = selectedRow == NSNotFound ? [NSIndexSet indexSet]
+        : [NSIndexSet indexSetWithIndex:selectedRow];
+    if (![selection isEqualToIndexSet:self.table.selectedRowIndexes])
+        [self.table selectRowIndexes:selection byExtendingSelection:NO];
+    else
+        [self updatePortDetails];
     [self updateStatus];
     [self updateTerminationButton];
 }
@@ -277,7 +307,7 @@ typedef NS_ENUM(NSUInteger, PortColumn) {
     Port selected = {0};
     struct proc_bsdinfo identity = {0};
     [self captureSelection:&selected identity:&identity];
-    [self reloadVisibleRowsWithSelection:selected identity:identity];
+    [self reloadVisibleRowsWithSelection:selected identity:identity previousSnapshot:&_snapshot];
 }
 
 - (void)tableView:(NSTableView *)tableView sortDescriptorsDidChange:(NSArray<NSSortDescriptor *> *)oldDescriptors
@@ -370,10 +400,10 @@ typedef NS_ENUM(NSUInteger, PortColumn) {
     _readFailed = !success;
     if (success) {
         _lastRefresh = [NSDate date];
-        [self.table deselectAll:nil];
-        release_snapshot(&_snapshot);
+        Snapshot previous = _snapshot;
         _snapshot = next;
-        [self reloadVisibleRowsWithSelection:selected identity:identity];
+        [self reloadVisibleRowsWithSelection:selected identity:identity previousSnapshot:&previous];
+        release_snapshot(&previous);
     } else {
         [self updateStatus];
         [self updateTerminationButton];
@@ -421,24 +451,28 @@ typedef NS_ENUM(NSUInteger, PortColumn) {
 {
     const Port *port = [self portAtRow:self.table.selectedRow];
     self.detailsCopyButton.enabled = port != NULL;
+    NSString *addressText = @"행을 선택하세요";
+    NSString *pathText = @"—";
     _selectedExecutable = nil;
-    self.addressValue.stringValue = @"행을 선택하세요";
-    self.pathValue.stringValue = @"—";
-    self.pathValue.toolTip = nil;
-    if (!port)
-        return;
 
-    NSString *address = [NSString stringWithUTF8String:port->address];
-    BOOL ipv6 = strchr(port->address, ':') != NULL;
-    self.addressValue.stringValue = [NSString stringWithFormat:ipv6 ? @"[%@]:%u" : @"%@:%u",
-                                     address, port->port];
+    if (port) {
+        NSString *address = [NSString stringWithUTF8String:port->address];
+        BOOL ipv6 = strchr(port->address, ':') != NULL;
+        addressText = [NSString stringWithFormat:ipv6 ? @"[%@]:%u" : @"%@:%u",
+                       address, port->port];
 
-    char path[PROC_PIDPATHINFO_MAXSIZE];
-    const Process *process = find_process(&_snapshot, port->pid);
-    _selectedExecutable = process_executable_path(process, path, sizeof(path))
-        ? [[NSFileManager defaultManager] stringWithFileSystemRepresentation:path length:strlen(path)]
-        : nil;
-    self.pathValue.stringValue = _selectedExecutable ? _selectedExecutable : @"실행 경로를 확인할 수 없습니다.";
+        char path[PROC_PIDPATHINFO_MAXSIZE];
+        const Process *process = find_process(&_snapshot, port->pid);
+        if (process_executable_path(process, path, sizeof(path)))
+            _selectedExecutable = [[NSFileManager defaultManager]
+                stringWithFileSystemRepresentation:path length:strlen(path)];
+        pathText = _selectedExecutable ? _selectedExecutable : @"실행 경로를 확인할 수 없습니다.";
+    }
+
+    if (![self.addressValue.stringValue isEqualToString:addressText])
+        self.addressValue.stringValue = addressText;
+    if (![self.pathValue.stringValue isEqualToString:pathText])
+        self.pathValue.stringValue = pathText;
     self.pathValue.toolTip = _selectedExecutable;
 }
 
